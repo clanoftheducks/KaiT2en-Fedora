@@ -1,0 +1,101 @@
+Subject: [PATCH] media: uvcvideo: use one URB per payload for the Apple T2 camera
+
+The T2 camera sends each picture as one bulk payload. uvcvideo splits it
+into 16 KB URBs, 85 of them for a 720p NV12 picture. The T2 holds back
+trackpad reports until the last one is done, so the pointer stutters while
+the camera is on.
+
+Use one URB per payload, as macOS does. Trackpad reports are normally 8 ms
+apart. With the camera streaming 720p on a MacBookPro15,1:
+
+                   99th percentile    over 12 ms
+  85 URBs          26.3 ms            237 of 981
+  1 URB             8.6 ms              0 of 981
+
+If there is no memory for buffers this large, the existing retry halves
+them. That still fixes it: 3 URBs per picture give 8.7 ms.
+
+Keep the URB size a multiple of the packet size. After a resolution change
+the T2 first sends a few pictures in the old size, and they overrun an URB
+cut to the exact size of a smaller payload.
+
+Isochronous endpoints keep the limit, because struct uvc_urb only has room
+for 32 packets.
+---
+--- a/drivers/media/usb/uvc/uvc_driver.c
++++ b/drivers/media/usb/uvc/uvc_driver.c
+@@ -2814,7 +2814,8 @@
+ 	  .bInterfaceClass	= USB_CLASS_VIDEO,
+ 	  .bInterfaceSubClass	= 1,
+ 	  .bInterfaceProtocol	= 0,
+-	  .driver_info		= (kernel_ulong_t)&uvc_quirk_probe_def },
++	  .driver_info		= UVC_INFO_QUIRK(UVC_QUIRK_PROBE_DEF
++					| UVC_QUIRK_WHOLE_PAYLOAD) },
+ 	/* Apple Built-In iSight via iBridge */
+ 	{ .match_flags		= USB_DEVICE_ID_MATCH_DEVICE
+ 				| USB_DEVICE_ID_MATCH_INT_INFO,
+--- a/drivers/media/usb/uvc/uvc_video.c
++++ b/drivers/media/usb/uvc/uvc_video.c
+@@ -1830,9 +1830,8 @@
+  * already allocated when resuming from suspend, in which case it will
+  * return without touching the buffers.
+  *
+- * Limit the buffer size to UVC_MAX_PACKETS bulk/isochronous packets. If the
+- * system is too low on memory try successively smaller numbers of packets
+- * until allocation succeeds.
++ * If the system is too low on memory try successively smaller numbers of
++ * packets until allocation succeeds.
+  *
+  * Return the number of allocated packets on success or 0 when out of memory.
+  */
+@@ -1851,8 +1850,6 @@
+ 	 * payloads across multiple URBs.
+ 	 */
+ 	npackets = DIV_ROUND_UP(size, psize);
+-	if (npackets > UVC_MAX_PACKETS)
+-		npackets = UVC_MAX_PACKETS;
+ 
+ 	/* Retry allocations until one succeed. */
+ 	for (; npackets > 0; npackets /= 2) {
+@@ -1862,7 +1859,7 @@
+ 			struct uvc_urb *uvc_urb = &stream->uvc_urb[i];
+ 
+ 			if (!uvc_alloc_urb_buffer(stream, uvc_urb, urb_size,
+-						  gfp_flags)) {
++						  gfp_flags | __GFP_NOWARN)) {
+ 				uvc_free_urb_buffers(stream, urb_size);
+ 				break;
+ 			}
+@@ -1928,7 +1925,7 @@
+ 	u32 size;
+ 
+ 	psize = usb_endpoint_max_periodic_payload(stream->dev->udev, ep);
+-	size = stream->ctrl.dwMaxVideoFrameSize;
++	size = min(stream->ctrl.dwMaxVideoFrameSize, UVC_MAX_PACKETS * psize);
+ 
+ 	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags);
+ 	if (npackets == 0)
+@@ -1984,6 +1981,13 @@
+ 	size = stream->ctrl.dwMaxPayloadTransferSize;
+ 	stream->bulk.max_payload_size = size;
+ 
++	/*
++	 * The Apple T2 holds back trackpad reports until the last URB of a
++	 * payload is done, so don't split payloads there.
++	 */
++	if (!(stream->dev->quirks & UVC_QUIRK_WHOLE_PAYLOAD))
++		size = min(size, UVC_MAX_PACKETS * psize);
++
+ 	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags);
+ 	if (npackets == 0)
+ 		return -ENOMEM;
+--- a/drivers/media/usb/uvc/uvcvideo.h
++++ b/drivers/media/usb/uvc/uvcvideo.h
+@@ -81,6 +81,7 @@
+ #define UVC_QUIRK_INVALID_DEVICE_SOF	0x00010000
+ #define UVC_QUIRK_MJPEG_NO_EOF		0x00020000
+ #define UVC_QUIRK_MSXU_META		0x00040000
++#define UVC_QUIRK_WHOLE_PAYLOAD		0x00080000
+ 
+ /* Format flags */
+ #define UVC_FMT_FLAG_COMPRESSED		0x00000001
